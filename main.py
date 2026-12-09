@@ -1,16 +1,33 @@
 import os
 
 
-BITS_BY_SIZE = [tuple(1 << pos for pos in range(size)) for size in range(27)]
-REVERSE_BITS_BY_SIZE = [tuple(1 << pos for pos in range(size - 1, -1, -1)) for size in range(27)]
-BLACK_NEXT_SCRATCH = [0] * 27
-WHITE_NEXT_SCRATCH = [0] * 27
 BINARY_DIGIT_TRANSLATION = bytes.maketrans(b"01", b".#")
+
+LANE_WIDTH = 29
+LANE_STATE_MASK = ((1 << 27) - 1) << 1
+LANE_REP = []
+LANE_FULL = []
+LANE_SENTINEL = []
+rep = 0
+for lane_count in range(27):
+    LANE_REP.append(rep)
+    LANE_FULL.append(LANE_STATE_MASK * rep)
+    LANE_SENTINEL.append((1 << (LANE_WIDTH - 1)) * rep)
+    rep |= 1 << (LANE_WIDTH * lane_count)
+LANE_BIT = []
+LANE_CATEGORY = []
+lane_bit = 1
+lane_category = LANE_STATE_MASK
+for lane in range(26):
+    LANE_BIT.append(lane_bit)
+    LANE_CATEGORY.append(lane_category)
+    lane_bit <<= LANE_WIDTH
+    lane_category <<= LANE_WIDTH
 
 
 def build_machine(clues):
     if not clues:
-        return 1, 0, 0, 0, 1
+        return 1, 0, 0, 1
 
     white_stay = 1
     white_shift = 0
@@ -27,7 +44,7 @@ def build_machine(clues):
         else:
             white_stay |= 1 << state
             accept = 1 << state
-    return white_stay, white_shift, black_shift, white_shift | black_shift, accept
+    return white_stay, white_shift, black_shift, accept
 
 
 def overlap_seed(size, clues):
@@ -51,49 +68,95 @@ def overlap_seed(size, clues):
     return black, white
 
 
-def solve_line(size, known_black, known_white, known, machine):
-    white_stay, white_shift, black_shift, shift_mask, accept = machine
+def solve_packed(size, can_black, can_white, machine, active):
+    white_stay, white_shift, black_shift, accept = machine
+    states = active << 1
+    forward_black = [0] * size
+    forward_white = [0] * size
+    for pos in range(size):
+        black_next = (states & black_shift) << 1
+        white_next = (states & white_stay) | ((states & white_shift) << 1)
+        forward_black[pos] = black_next
+        forward_white[pos] = white_next
+        states = (black_next & can_black[pos]) | (white_next & can_white[pos])
 
-    black_next_scratch = BLACK_NEXT_SCRATCH
-    white_next_scratch = WHITE_NEXT_SCRATCH
-    states = 1
-    pos = 0
-    for bit in BITS_BY_SIZE[size]:
-        if not known & bit:
-            black_next = (states & black_shift) << 1
-            white_next = (states & white_stay) | ((states & white_shift) << 1)
-            states = black_next | white_next
-            black_next_scratch[pos] = black_next
-            white_next_scratch[pos] = white_next
-        elif known_black & bit:
-            states = (states & black_shift) << 1
-        else:
-            states = (states & white_stay) | ((states & white_shift) << 1)
-        pos += 1
-
+    sentinel = LANE_SENTINEL[size]
+    ones = LANE_REP[size]
     forced_black = 0
     forced_white = 0
-    after = accept
-    pos = size - 1
-    for bit in REVERSE_BITS_BY_SIZE[size]:
-        if not known & bit:
-            can_black = black_next_scratch[pos] & after
-            can_white = white_next_scratch[pos] & after
-            if can_black:
-                if not can_white:
-                    forced_black |= bit
-            else:
-                forced_white |= bit
-            after = ((after >> 1) & shift_mask) | (after & white_stay)
-        elif known_black & bit:
-            after = (after >> 1) & black_shift
-        else:
-            after = (after & white_stay) | ((after >> 1) & white_shift)
-        pos -= 1
+    after = accept & (active * LANE_STATE_MASK)
+    for pos in range(size - 1, -1, -1):
+        black_possible = forward_black[pos] & after
+        white_possible = forward_white[pos] & after
+        black_zero = (black_possible - ones) & sentinel
+        white_zero = (white_possible - ones) & sentinel
+        shift = LANE_WIDTH - 1 - pos
+        forced_black |= white_zero >> shift
+        forced_white |= black_zero >> shift
+        down = after >> 1
+        after_black = down & black_shift
+        after_white = (after & white_stay) | (down & white_shift)
+        after = (after_black & can_black[pos]) | (after_white & can_white[pos])
     return forced_black, forced_white
 
 
+def combine_machines(clues, machines):
+    white_stay = 0
+    white_shift = 0
+    black_shift = 0
+    accept = 0
+    for lane, clue in enumerate(clues):
+        ws, wh, bsh, acc = machines[clue]
+        offset = LANE_WIDTH * lane + 1
+        white_stay |= ws << offset
+        white_shift |= wh << offset
+        black_shift |= bsh << offset
+        accept |= acc << offset
+    return white_stay, white_shift, black_shift, accept
+
+
+def propagate(active, forced_black, forced_white, own_black, own_white,
+              own_can_black, own_can_white, other_black, other_white,
+              other_can_black, other_can_white, size, full):
+    lane_bits = LANE_BIT
+    lane_categories = LANE_CATEGORY
+    opposite_active = 0
+    for line in range(size):
+        if not active & lane_bits[line]:
+            continue
+        offset = LANE_WIDTH * line
+        want_black = (forced_black >> offset) & full
+        want_white = (forced_white >> offset) & full
+        known = own_black[line] | own_white[line]
+        new_black = want_black & ~known
+        new_white = want_white & ~known
+        bits = new_black | new_white
+        if bits:
+            own_black[line] |= new_black
+            own_white[line] |= new_white
+            lane = lane_categories[line]
+            line_bit = 1 << line
+            while bits:
+                cell_bit = bits & -bits
+                pos = cell_bit.bit_length() - 1
+                bits ^= cell_bit
+                pos_lane = lane_categories[pos]
+                opposite_active |= lane_bits[pos]
+                if new_black & cell_bit:
+                    own_can_white[pos] &= ~lane
+                    other_black[pos] |= line_bit
+                    other_can_white[line] &= ~pos_lane
+                else:
+                    own_can_black[pos] &= ~lane
+                    other_white[pos] |= line_bit
+                    other_can_black[line] &= ~pos_lane
+    return opposite_active
+
+
 def solve(rows, cols, size):
+    if size == 1:
+        return [1 if rows[0] else 0]
+
     row_black = [0] * size
     row_white = [0] * size
     col_black = [0] * size
@@ -104,100 +167,73 @@ def solve(rows, cols, size):
         if clue not in machines:
             machines[clue] = build_machine(clue)
             seeds[clue] = overlap_seed(size, clue)
-    row_machines = [machines[clue] for clue in rows]
-    col_machines = [machines[clue] for clue in cols]
 
-    for row in range(size):
-        seed_black, seed_white = seeds[rows[row]]
-        row_black[row] |= seed_black
-        row_white[row] |= seed_white
-        bits = seed_black | seed_white
-        while bits:
-            cell_bit = bits & -bits
-            col = cell_bit.bit_length() - 1
-            bits ^= cell_bit
-            if seed_black & cell_bit:
-                col_black[col] |= 1 << row
-            else:
-                col_white[col] |= 1 << row
-    for col in range(size):
-        seed_black, seed_white = seeds[cols[col]]
-        col_black[col] |= seed_black
-        col_white[col] |= seed_white
-        bits = seed_black | seed_white
-        while bits:
-            cell_bit = bits & -bits
-            row = cell_bit.bit_length() - 1
-            bits ^= cell_bit
-            if seed_black & cell_bit:
-                row_black[row] |= 1 << col
-            else:
-                row_white[row] |= 1 << col
-
+    row_machine = combine_machines(rows, machines)
+    col_machine = combine_machines(cols, machines)
+    all_categories = LANE_FULL[size]
+    row_can_black = [all_categories] * size
+    row_can_white = [all_categories] * size
+    col_can_black = [all_categories] * size
+    col_can_white = [all_categories] * size
     full = (1 << size) - 1
-    queue = [size + col for col in range(size)] + list(range(size))
-    queued_rows = full
-    queued_cols = full
-    append = queue.append
+    all_active = LANE_REP[size]
+    row_seed_black = 0
+    row_seed_white = 0
+    col_seed_black = 0
+    col_seed_white = 0
+    for line in range(size):
+        offset = LANE_WIDTH * line
+        seed_black, seed_white = seeds[rows[line]]
+        row_seed_black |= seed_black << offset
+        row_seed_white |= seed_white << offset
+        seed_black, seed_white = seeds[cols[line]]
+        col_seed_black |= seed_black << offset
+        col_seed_white |= seed_white << offset
 
-    for item in queue:
-        if item < size:
-            row = item
-            rowbit = 1 << row
-            queued_rows &= ~rowbit
-            black = row_black[row]
-            white = row_white[row]
-            if black | white == full:
-                continue
-            forced_black, forced_white = solve_line(
-                size, black, white, black | white, row_machines[row]
+    col_active = propagate(
+        all_active, row_seed_black, row_seed_white,
+        row_black, row_white, row_can_black, row_can_white,
+        col_black, col_white, col_can_black, col_can_white,
+        size, full,
+    )
+    row_active = propagate(
+        all_active, col_seed_black, col_seed_white,
+        col_black, col_white, col_can_black, col_can_white,
+        row_black, row_white, row_can_black, row_can_white,
+        size, full,
+    )
+
+    if not row_active and any((row_black[row] | row_white[row]) != full for row in range(size)):
+        row_active = all_active
+    if not col_active and any((col_black[col] | col_white[col]) != full for col in range(size)):
+        col_active = all_active
+
+    while row_active or col_active:
+        if row_active:
+            active = row_active
+            row_active = 0
+            forced_black, forced_white = solve_packed(
+                size, row_can_black, row_can_white, row_machine, active
             )
-            new_black = forced_black & ~black
-            new_white = forced_white & ~white
-            if new_black or new_white:
-                row_black[row] = black | new_black
-                row_white[row] = white | new_white
-                bits = new_black | new_white
-                while bits:
-                    cell_bit = bits & -bits
-                    col = cell_bit.bit_length() - 1
-                    bits ^= cell_bit
-                    if new_black & cell_bit:
-                        col_black[col] |= rowbit
-                    else:
-                        col_white[col] |= rowbit
-                    if not queued_cols & cell_bit:
-                        queued_cols |= cell_bit
-                        append(size + col)
-        else:
-            col = item - size
-            colbit = 1 << col
-            queued_cols &= ~colbit
-            black = col_black[col]
-            white = col_white[col]
-            if black | white == full:
-                continue
-            forced_black, forced_white = solve_line(
-                size, black, white, black | white, col_machines[col]
+            col_active |= propagate(
+                active, forced_black, forced_white,
+                row_black, row_white, row_can_black, row_can_white,
+                col_black, col_white, col_can_black, col_can_white,
+                size, full,
             )
-            new_black = forced_black & ~black
-            new_white = forced_white & ~white
-            if new_black or new_white:
-                col_black[col] = black | new_black
-                col_white[col] = white | new_white
-                bits = new_black | new_white
-                while bits:
-                    cell_bit = bits & -bits
-                    row = cell_bit.bit_length() - 1
-                    bits ^= cell_bit
-                    rowbit = 1 << row
-                    if new_black & cell_bit:
-                        row_black[row] |= colbit
-                    else:
-                        row_white[row] |= colbit
-                    if not queued_rows & rowbit:
-                        queued_rows |= rowbit
-                        append(row)
+
+        if col_active:
+            active = col_active
+            col_active = 0
+            forced_black, forced_white = solve_packed(
+                size, col_can_black, col_can_white, col_machine, active
+            )
+            row_active |= propagate(
+                active, forced_black, forced_white,
+                col_black, col_white, col_can_black, col_can_white,
+                row_black, row_white, row_can_black, row_can_white,
+                size, full,
+            )
 
     for row in range(size):
         if row_black[row] | row_white[row] != full:
